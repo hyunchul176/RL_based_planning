@@ -1144,7 +1144,7 @@ class ModuleWorld:
         blueprint = self.world.get_blueprint_library().filter('vehicle.tesla.model3')[0]
         blueprint.set_attribute('role_name', 'hero')
         if blueprint.has_attribute('color'):
-            color = '10,0,0'  # Red
+            color = '0,0,255'  # Blue - EV (Experiment Vehicle)
             blueprint.set_attribute('color', color)
 
         x, y, z, yaw = frenet_to_inertial(self.init_s, self.init_d, self.global_csp)
@@ -1152,7 +1152,15 @@ class ModuleWorld:
 
         spawn_point = carla.Transform(location=carla.Location(x=x, y=y, z=z), rotation=carla.Rotation(pitch=0.0, yaw=math.degrees(yaw), roll=0.0))
         self.hero_actor = self.world.spawn_actor(blueprint, spawn_point)
-        self.hero_actor.set_autopilot(False,self.tm_port)
+
+        # Set autopilot to False (EV is controlled by RL, not Traffic Manager)
+        try:
+            self.hero_actor.set_autopilot(False, self.tm_port)
+        except RuntimeError as e:
+            # Traffic Manager port binding error - ignore since we don't use autopilot for EV
+            print(f'[WARNING] Could not set autopilot (port binding error): {e}')
+            print(f'[INFO] EV will be controlled by RL, not Traffic Manager - this is expected')
+
         print('Spawned ego in: ', spawn_point)
 
         self.hero_transform = self.hero_actor.get_transform()
@@ -1177,7 +1185,9 @@ class ModuleWorld:
         #  should be larger than 50. bc other actors will be spawned in range: s = [init_s-50, init_s+150]
         #  should be smaller than max_s - track_length to have all tracks with the same length
 
-        self.init_d = np.random.randint(-1, 3) * self.LANE_WIDTH  # -1 and 3 because global route is defined on the second lane from left
+        # EV (hero) is now fixed at the configured lane index (default: 0 = 2nd lane from left)
+        ev_lane_index = int(cfg.TRAFFIC_MANAGER.EV_LANE_INDEX)
+        self.init_d = ev_lane_index * self.LANE_WIDTH
 
         x, y, z, yaw = frenet_to_inertial(self.init_s, self.init_d, self.global_csp)
         z += 0.1
@@ -1240,10 +1250,32 @@ class ModuleWorld:
             'Map Name:          %10s' % self.town_map.name,
         ]
 
+        # Add vehicle legend
+        traffic_mgr = self.module_manager.get_module(MODULE_TRAFFIC)
+        rl_sv_status = 'Not switched'
+        rl_sv_id = 'N/A'
+        if traffic_mgr:
+            for actor_dict in traffic_mgr.actors_batch:
+                if actor_dict.get('Controller Type') == 'RL':
+                    rl_sv_status = 'Active'
+                    rl_sv_id = str(actor_dict['Actor'].id)
+                    break
+
+        legend_text = [
+            '=== Vehicle Legend ===',
+            'Blue:   EV (Hero)',
+            'Gray:   SV (Cruise)',
+            'Orange: SV (RL)',
+            '',
+            'RL-SV Status: %s' % rl_sv_status,
+            'RL-SV ID:     %s' % rl_sv_id,
+        ]
+
         module_info_text = module_info_text
         module_hud = self.module_manager.get_module(MODULE_HUD)
         module_hud.add_info(self.name, module_info_text)
         module_hud.add_info('HERO', hero_mode_text)
+        module_hud.add_info('LEGEND', legend_text)
 
     @staticmethod
     def on_world_tick(weak_self, timestamp):
@@ -1368,8 +1400,24 @@ class ModuleWorld:
             color = COLOR_SKY_BLUE_0
             if int(v[0].attributes['number_of_wheels']) == 2:
                 color = COLOR_CHOCOLATE_1
+
+            # Check if this is the hero (EV)
             if v[0].attributes['role_name'] == 'hero':
-                color = COLOR_CHAMELEON_0
+                color = (0, 0, 255)  # Blue for EV
+
+            # Check if this is an RL-controlled SV (from traffic manager)
+            else:
+                # Try to find this actor in the traffic manager's actors_batch
+                traffic_mgr = self.module_manager.get_module(MODULE_TRAFFIC)
+                if traffic_mgr:
+                    for actor_dict in traffic_mgr.actors_batch:
+                        if actor_dict['Actor'].id == v[0].id:
+                            if actor_dict.get('Controller Type') == 'RL':
+                                color = (255, 165, 0)  # Orange for RL-controlled SV
+                            elif actor_dict.get('Vehicle Type') == 'SV':
+                                color = (128, 128, 128)  # Gray for Cruise-controlled SV
+                            break
+
             # Compute bounding box points
             bb = v[0].bounding_box.extent
             corners = [carla.Location(x=-bb.x, y=-bb.y),
@@ -1667,6 +1715,10 @@ class TrafficManager:
         self.max_s = int(cfg.CARLA.MAX_S)
         self.track_length = int(cfg.GYM_ENV.TRACK_LENGTH)
 
+        # New parameters for multi-vehicle scenario
+        self.ev_lane_index = int(cfg.TRAFFIC_MANAGER.EV_LANE_INDEX)
+        self.spawn_range_s = float(cfg.TRAFFIC_MANAGER.SPAWN_RANGE_S)
+
     def update_global_route_csp(self, global_route_csp):
         self.global_csp = global_route_csp
 
@@ -1706,9 +1758,16 @@ class TrafficManager:
 
         return estimated_s
 
-    def spawn_one_actor(self, s, lane, targetSpeed):
+    def spawn_one_actor(self, s, lane, targetSpeed, vehicle_type='SV', color=None):
         """
         Spawn an actor on the main road based on the frenet s and d values
+
+        Args:
+            s: Frenet s coordinate
+            lane: Lane index
+            targetSpeed: Target speed for the vehicle
+            vehicle_type: 'EV' for Experiment Vehicle or 'SV' for Surrounding Vehicle
+            color: Specific color to set (e.g., '0,0,255' for blue, '128,128,128' for gray)
         """
         if self.global_csp is None:
             return
@@ -1718,8 +1777,11 @@ class TrafficManager:
 
         blueprint = random.choice(self.blueprints)
         if blueprint.has_attribute('color'):
-            color = random.choice(blueprint.get_attribute('color').recommended_values)
-            blueprint.set_attribute('color', color)
+            if color is not None:
+                blueprint.set_attribute('color', color)
+            else:
+                color = random.choice(blueprint.get_attribute('color').recommended_values)
+                blueprint.set_attribute('color', color)
 
         transform = carla.Transform(location=carla.Location(x=x, y=y, z=z + 0.3), rotation=carla.Rotation(pitch=0.0, yaw=math.degrees(yaw), roll=0.0))
 
@@ -1729,14 +1791,29 @@ class TrafficManager:
         if otherActor is not None:
             # create a line of sight sensor attached to the vehicle
             los_sensor = LineOfSightSensor(otherActor)
-            otherActor.set_autopilot(False, self.tm_port)
+
+            # Set autopilot to False (SVs are controlled by CruiseControl, not Traffic Manager)
+            try:
+                otherActor.set_autopilot(False, self.tm_port)
+            except RuntimeError as e:
+                # Traffic Manager port binding error - ignore since we use CruiseControl for SVs
+                pass  # Silently ignore for SVs
+
             # CARLA 0.9.14 호환성: set_velocity -> set_target_velocity
             otherActor.set_target_velocity(carla.Vector3D(x=0, y=0, z=0))
             otherActor.set_target_angular_velocity(carla.Vector3D(x=0, y=0, z=0))
             # keep actors and sensors to destroy them when an episode is finished
             cruiseControl = CruiseControl(otherActor, los_sensor, s, d, lane, self.module_manager, targetSpeed=targetSpeed)
             deq_s = deque([s], maxlen=50)
-            self.actors_batch.append({'Actor': otherActor, 'Sensor': los_sensor, 'Cruise Control': cruiseControl, 'Frenet State': [deq_s, d]})
+            self.actors_batch.append({
+                'Actor': otherActor,
+                'Sensor': los_sensor,
+                'Cruise Control': cruiseControl,
+                'Frenet State': [deq_s, d],
+                'Vehicle Type': vehicle_type,
+                'Controller Type': 'Cruise',
+                'Original Color': color if color else 'random'
+            })
         return otherActor
 
     def start(self):
@@ -1749,21 +1826,11 @@ class TrafficManager:
 
     def reset(self, ego_s, ego_d):
         """
-        Spawn random N_INIT_CARS in random blocks of a grid world
-        Grid locations: from s = egos_s - 20 to s = egos_s + 170 in frenet frame
-        Grid numbers are in range [0, 79]. Each actor will be spawned in a random grid
-        It's possible for an actor to be be spawned at the ego location, so we remove the ego grid number from the grid choices.
-        Grid world indices:
-        row   0   1  2  ... 19      <== column
-              ----------------
-        -1 |  0   4  8  ... 76
-         0 |  1   5  9  ... 77
-         1 |  2   6  10 ... 78
-         2 |  3   7  11 ... 79
-         grid width = Lane width = 3.5 (m)
-         grid length = 10 (m)
-         ego col = 2
-         ego row/lane = randomly initialized
+        Spawn 6 Surrounding Vehicles (SVs) within ±10m of EV's position
+        EV is spawned separately as the "hero" vehicle
+        Constraint: No SV should be in EV's lane AND ahead of EV
+
+        Lane indices: -1, 0, 1, 2 (EV is fixed at lane 0)
         """
         # remove actors and sensors
         for actor_dic in self.actors_batch:
@@ -1773,18 +1840,34 @@ class TrafficManager:
         # delete class instances and re-initialize lists
         del self.actors_batch[:]
 
-        # re-spawn N_INIT_CARS of actors
-        ego_lane = int(ego_d / self.LANE_WIDTH)
-        ego_grid_n = ego_lane + 9  # in Grid world (see notes above), ego is in column 2 so its grid number will be based on its lane number
-        grid_choices = np.arange(16, 60)
+        # EV lane is fixed at ev_lane_index (default 0 = 2nd lane from left)
+        ev_lane = self.ev_lane_index
+        available_lanes = [-1, 0, 1, 2]
 
-        rnd_indices = np.random.choice(grid_choices, self.N_SPAWN_CARS, replace=False)
-        for idx in rnd_indices:
-            col = idx // 4  # col number [0, 19]
-            lane = idx - col * 4 - 1  # lane number [-1, 2]
-            s = ego_s + col * 10 - 20  # -20 bc ego is on second column
+        # Spawn SVs within ±spawn_range_s of EV
+        spawned_count = 0
+        max_attempts = 100  # Prevent infinite loop
+
+        for attempt in range(max_attempts):
+            if spawned_count >= self.N_SPAWN_CARS:
+                break
+
+            # Random position within range
+            s_offset = random.uniform(-self.spawn_range_s, self.spawn_range_s)
+            sv_s = ego_s + s_offset
+            sv_lane = random.choice(available_lanes)
+
+            # Check constraint: No SV in EV's lane ahead of EV
+            if sv_lane == ev_lane and sv_s > ego_s:
+                continue  # Skip this spawn, try again
+
             targetSpeed = random.uniform(self.min_speed, self.max_speed)  # m/s
-            self.spawn_one_actor(s, lane, targetSpeed)
+            actor = self.spawn_one_actor(sv_s, sv_lane, targetSpeed, vehicle_type='SV', color='128,128,128')
+
+            if actor is not None:
+                spawned_count += 1
+
+        print(f"TrafficManager: Spawned {spawned_count} SVs around EV at s={ego_s:.1f}, lane={ev_lane}")
 
     def destroy(self):
         # remove actors and sensors

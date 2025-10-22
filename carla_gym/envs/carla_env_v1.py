@@ -6,12 +6,14 @@ UCSC - ASL
 import gym
 import time
 import itertools
+import os
 from tools.modules import *
 from config import cfg
 from agents.local_planner.frenet_optimal_trajectory import FrenetPlanner as MotionPlanner
 from agents.low_level_controller.controller import VehiclePIDController
 from agents.tools.misc import get_speed
 from agents.low_level_controller.controller import IntelligentDriverModel
+from tools.rl_sv_controller import RLSVController
 
 MODULE_WORLD = 'WORLD'
 MODULE_HUD = 'HUD'
@@ -146,6 +148,15 @@ class CarlaGymEnv(gym.Env):
             self.dt = float(cfg.CARLA.DT)
         else:
             self.dt = 0.05
+
+        # RL-SV (RL-controlled Surrounding Vehicle) variables
+        self.rl_switch_time = float(cfg.TRAFFIC_MANAGER.RL_SWITCH_TIME)
+        self.rl_model_path = cfg.TRAFFIC_MANAGER.RL_MODEL_PATH
+        self.simulation_start_time = None
+        self.rl_switched = False
+        self.rl_sv_actor_dict = None  # Reference to the switched SV actor dictionary
+        self.rl_sv_model = None  # Loaded DDPG model for RL-SV
+        self.rl_sv_controller = None  # RLSVController instance
 
     def seed(self, seed=None):
         pass
@@ -507,12 +518,54 @@ class CarlaGymEnv(gym.Env):
                 self.world_module.points_to_draw['waypoint ahead'] = carla.Location(x=cmdWP[0], y=cmdWP[1])
                 self.world_module.points_to_draw['waypoint ahead 2'] = carla.Location(x=cmdWP2[0], y=cmdWP2[1])
 
+                # Draw 3D debug boxes for vehicle identification (play_mode=2)
+                if self.world_module.args.play_mode == 2:
+                    # Draw blue box above EV
+                    ego_location = self.ego.get_location()
+                    ego_box = carla.Location(x=ego_location.x, y=ego_location.y, z=ego_location.z + 3.0)
+                    self.world_module.world.debug.draw_point(
+                        ego_box, size=0.3, color=carla.Color(0, 0, 255), life_time=0.1
+                    )
+
+                    # Draw orange box above RL-SV if switched
+                    if self.rl_switched and self.rl_sv_actor_dict is not None:
+                        rl_sv_location = self.rl_sv_actor_dict['Actor'].get_location()
+                        rl_sv_box = carla.Location(x=rl_sv_location.x, y=rl_sv_location.y, z=rl_sv_location.z + 3.0)
+                        self.world_module.world.debug.draw_point(
+                            rl_sv_box, size=0.3, color=carla.Color(255, 165, 0), life_time=0.1
+                        )
+
             """
                     **********************************************************************************************************************
                     ************************************************ Update Carla ********************************************************
                     **********************************************************************************************************************
             """
             self.module_manager.tick()  # Update carla world
+
+            # RL-SV Controller Switching Logic
+            if self.simulation_start_time is None:
+                self.simulation_start_time = time.time()
+
+            elapsed_sim_time = time.time() - self.simulation_start_time
+
+            # Check if it's time to switch a SV to RL control
+            if not self.rl_switched and elapsed_sim_time >= self.rl_switch_time:
+                self._switch_closest_sv_to_rl()
+
+            # Execute RL-SV control if switched
+            if self.rl_switched and self.rl_sv_controller is not None:
+                try:
+                    sv_s, sv_d, sv_speed = self.rl_sv_controller.execute_control_step(
+                        self.ego,
+                        self.traffic_module.actors_batch,
+                        elapsed_sim_time
+                    )
+                    # Update the SV's Frenet state in the actors_batch
+                    if self.rl_sv_actor_dict is not None:
+                        self.rl_sv_actor_dict['Frenet State'][0].append(sv_s)
+                except Exception as e:
+                    print(f"RL-SV control error: {e}")
+
             if self.auto_render:
                 self.render()
 
@@ -618,6 +671,105 @@ class CarlaGymEnv(gym.Env):
         if self.verbosity: print('REWARD'.ljust(15), '{:+8.6f}'.format(reward))
         return self.state, reward, done, {'reserved': 0}
 
+    def _preload_rl_sv_model(self):
+        """
+        Pre-load the RL model at initialization to avoid freezing during episode
+        """
+        try:
+            from stable_baselines import DDPG
+            model_path = self.rl_model_path
+
+            # Check if model exists
+            if not os.path.exists(model_path + '.zip') and not os.path.exists(model_path):
+                print(f"[WARNING] RL model not found at {model_path}")
+                print(f"[WARNING] RL-SV switching will be disabled")
+                self.rl_sv_model = None
+                return
+
+            print(f"[INFO] Pre-loading RL model from {model_path}...")
+            self.rl_sv_model = DDPG.load(model_path)
+            print(f"[INFO] RL model pre-loaded successfully")
+
+        except Exception as e:
+            print(f"[ERROR] Failed to pre-load RL model: {e}")
+            import traceback
+            traceback.print_exc()
+            self.rl_sv_model = None
+
+    def _switch_closest_sv_to_rl(self):
+        """
+        Switch the closest Surrounding Vehicle to RL control
+        Uses pre-loaded model to avoid freezing
+        """
+        if self.rl_sv_model is None:
+            print("[WARNING] RL model not loaded, cannot switch SV to RL control")
+            return
+
+        if len(self.traffic_module.actors_batch) == 0:
+            print("[WARNING] No SVs available to switch to RL control")
+            return
+
+        # Find closest SV to EV
+        ego_location = self.ego.get_location()
+        min_distance = float('inf')
+        closest_sv_dict = None
+
+        for actor_dict in self.traffic_module.actors_batch:
+            if actor_dict.get('Vehicle Type') == 'SV' and actor_dict.get('Controller Type') == 'Cruise':
+                sv_actor = actor_dict['Actor']
+                sv_location = sv_actor.get_location()
+                distance = math.sqrt(
+                    (ego_location.x - sv_location.x)**2 +
+                    (ego_location.y - sv_location.y)**2 +
+                    (ego_location.z - sv_location.z)**2
+                )
+                if distance < min_distance:
+                    min_distance = distance
+                    closest_sv_dict = actor_dict
+
+        if closest_sv_dict is None:
+            print("[WARNING] No suitable SV found for RL switching")
+            return
+
+        # Get initial Frenet state from CruiseControl before creating RL controller
+        try:
+            cruise_ctrl = closest_sv_dict['Cruise Control']
+            initial_s = cruise_ctrl.s
+            initial_d = cruise_ctrl.d
+
+            # Create RL-SV controller (model already loaded)
+            self.rl_sv_controller = RLSVController(
+                sv_actor=closest_sv_dict['Actor'],
+                sv_sensor=closest_sv_dict['Sensor'],
+                rl_model=self.rl_sv_model,
+                global_route=self.global_route,
+                module_manager=self.module_manager
+            )
+
+            # Initialize RL-SV controller with current Frenet state from CruiseControl
+            self.rl_sv_controller.s_history = deque([initial_s], maxlen=50)
+            self.rl_sv_controller.d_value = initial_d
+
+            # Initialize motion planner with current state
+            self.rl_sv_controller.motionPlanner.reset(initial_s, initial_d, df_n=0, Tf=4, Vf_n=0, optimal_path=False)
+
+            # Update actor dictionary
+            closest_sv_dict['Controller Type'] = 'RL'
+            closest_sv_dict['RL Switch Time'] = time.time() - self.simulation_start_time
+            self.rl_sv_actor_dict = closest_sv_dict
+
+            # Change vehicle color to orange
+            closest_sv_dict['Display Color'] = 'orange'
+
+            self.rl_switched = True
+            print(f"[INFO] Switched SV (ID: {closest_sv_dict['Actor'].id}) to RL control at distance {min_distance:.1f}m")
+            print(f"[INFO] Initial Frenet state: s={initial_s:.1f}, d={initial_d:.1f}")
+
+        except Exception as e:
+            print(f"[ERROR] Failed to switch SV to RL control: {e}")
+            import traceback
+            traceback.print_exc()
+
     def reset(self):
         self.vehicleController.reset()
         self.world_module.reset()
@@ -630,6 +782,13 @@ class CarlaGymEnv(gym.Env):
         self.n_step = 0  # initialize episode steps count
         self.eps_rew = 0
         self.is_first_path = True
+
+        # Reset RL-SV state
+        self.simulation_start_time = None
+        self.rl_switched = False
+        self.rl_sv_actor_dict = None
+        self.rl_sv_controller = None
+        # Keep rl_sv_model loaded to avoid reloading each episode
         init_norm_d = round((init_d + self.LANE_WIDTH) / (3 * self.LANE_WIDTH), 2)
         ego_s_list = [self.init_s for _ in range(self.look_back)]
         ego_d_list = [init_d for _ in range(self.look_back)]
@@ -673,6 +832,9 @@ class CarlaGymEnv(gym.Env):
             self.module_manager.register_module(self.hud_module)
             self.input_module = ModuleInput(MODULE_INPUT, module_manager=self.module_manager)
             self.module_manager.register_module(self.input_module)
+
+        # Pre-load RL model for SV control to avoid freezing during episode
+        self._preload_rl_sv_model()
 
         # generate and save global route if it does not exist in the road_maps folder
         if self.global_route is None:
