@@ -62,8 +62,6 @@ class RLSVController:
         self.s_history = deque([0], maxlen=50)
         self.d_value = 0
         self.current_lane = 0
-        self.overtake_initiated = False
-        self.overtake_completed = False
         self.f_idx = 1  # Frenet path index
 
         # For observation tracking
@@ -157,7 +155,7 @@ class RLSVController:
         ev_location = ev_actor.get_location()
         ev_yaw = math.radians(ev_actor.get_transform().rotation.yaw)
         ev_state = [ev_location.x, ev_location.y, ev_yaw, 0, 0, None, self.max_s]
-        ev_s, ev_d = self.motionPlanner.estimate_frenet_state(ev_state, 0)
+        ev_s, ev_d = self.estimate_frenet_state(ev_state, 0)
 
         # Relative position to EV
         rel_s = (ev_s - sv_s) / self.max_s
@@ -178,34 +176,6 @@ class RLSVController:
 
         return np.array(obs_timesteps, dtype=np.float32)
 
-    def should_overtake(self, ev_actor):
-        """
-        Determine if the SV should attempt to overtake the EV
-
-        Args:
-            ev_actor: The EV actor
-
-        Returns:
-            bool: True if overtaking should be attempted
-        """
-        # Get positions
-        sv_location = self.sv_actor.get_location()
-        sv_yaw = math.radians(self.sv_actor.get_transform().rotation.yaw)
-        sv_state = [sv_location.x, sv_location.y, sv_yaw, 0, 0, None, self.max_s]
-        sv_s, sv_d = self.estimate_frenet_state(sv_state, 0)
-
-        ev_location = ev_actor.get_location()
-        ev_yaw = math.radians(ev_actor.get_transform().rotation.yaw)
-        ev_state = [ev_location.x, ev_location.y, ev_yaw, 0, 0, None, self.max_s]
-        ev_s, ev_d = self.motionPlanner.estimate_frenet_state(ev_state, 0)
-
-        # Check if EV is ahead and in adjacent/same lane
-        is_ev_ahead = ev_s > sv_s
-        lane_diff = abs(ev_d - sv_d)
-        is_same_or_adjacent = lane_diff < 2 * self.LANE_WIDTH
-
-        return is_ev_ahead and is_same_or_adjacent and not self.overtake_completed
-
     def execute_control_step(self, ev_actor, traffic_actors, elapsed_time):
         """
         Execute one control step for the RL-SV
@@ -222,27 +192,41 @@ class RLSVController:
         obs = self.get_observation(ev_actor, traffic_actors)
 
         # Get action from RL model
-        action, _ = self.rl_model.predict(obs, deterministic=True)
+        if self.rl_model is None:
+            print("[ERROR] RL model is None!")
+            action = np.array([0.0])
+        else:
+            action, _ = self.rl_model.predict(obs, deterministic=True)
+            if action is None:
+                print("[ERROR] RL model returned None action!")
+                action = np.array([0.0])
 
-        # Determine if we should attempt overtaking
-        if not self.overtake_initiated and self.should_overtake(ev_actor):
-            self.overtake_initiated = True
-            print(f"RL-SV: Initiating overtake maneuver at t={elapsed_time:.1f}s")
-            # Bias action toward lane change (left preference)
-            action = np.clip(action - 0.5, -1, 1)  # Bias left
-
-        # Execute motion planning
+        # Get current positions for overtaking decision
         sv_location = self.sv_actor.get_location()
+        sv_yaw = math.radians(self.sv_actor.get_transform().rotation.yaw)
+        sv_s, sv_d = self.estimate_frenet_state([sv_location.x, sv_location.y, sv_yaw, 0, 0, None, self.max_s], 0)
+
+        ev_location = ev_actor.get_location()
+        ev_yaw = math.radians(ev_actor.get_transform().rotation.yaw)
+        ev_state = [ev_location.x, ev_location.y, ev_yaw, 0, 0, None, self.max_s]
+        ev_s, ev_d = self.estimate_frenet_state(ev_state, 0)
+
+        # Print RL-SV status periodically
+        if elapsed_time % 1.0 < 0.1:
+            print(f"[INFO] RL-SV: Free driving at t={elapsed_time:.1f}s")
+            print(f"[INFO] RL-SV: s={sv_s:.1f}, d={sv_d:.1f}, action={float(action):.2f} | EV: s={ev_s:.1f}, d={ev_d:.1f}")
+
+        # Let RL model decide freely - NO forced lane change bias
+
+        # Execute motion planning (reuse sv_location from above)
         sv_speed = get_speed(self.sv_actor)
         sv_acc_vec = self.sv_actor.get_acceleration()
         sv_acc = math.sqrt(sv_acc_vec.x ** 2 + sv_acc_vec.y ** 2 + sv_acc_vec.z ** 2)
-        sv_yaw = math.radians(self.sv_actor.get_transform().rotation.yaw)
         sv_temp = [self.sv_actor.get_velocity(), self.sv_actor.get_acceleration()]
 
         sv_state = [sv_location.x, sv_location.y, sv_speed, sv_acc, sv_yaw, sv_temp, self.max_s]
 
-        # Get current Frenet position
-        sv_s, sv_d = self.estimate_frenet_state([sv_location.x, sv_location.y, sv_yaw, 0, 0, sv_temp, self.max_s], 0)
+        # sv_s and sv_d already calculated above
 
         # Run motion planner
         fpath, lanechange, off_the_road = self.motionPlanner.run_step_single_path(
@@ -291,6 +275,19 @@ class RLSVController:
             control = self.vehicleController.run_step_2_wp(cmdSpeed, cmdWP, cmdWP2)
             self.sv_actor.apply_control(control)
 
+            # Visualize RL-SV trajectory (like EV)
+            world_module = self.module_manager.get_module('WORLD')
+            if world_module and world_module.args.play_mode != 0:
+                import carla
+                # Draw RL-SV trajectory in different color (e.g., blue)
+                for i in range(len(fpath.t)):
+                    world_module.points_to_draw[f'rl_sv_path wp {i}'] = [
+                        carla.Location(x=fpath.x[i], y=fpath.y[i]),
+                        'COLOR_SKY_BLUE_0'  # Blue color for RL-SV trajectory
+                    ]
+                # Mark current RL-SV position
+                world_module.points_to_draw['rl_sv_pos'] = [self.sv_actor.get_location(), 'COLOR_SCARLET_RED_0']
+
             # Update world (handled by main tick)
             break  # Only execute one step per RL decision
 
@@ -298,23 +295,10 @@ class RLSVController:
         self.s_history.append(sv_s)
         self.d_value = sv_d
 
-        # Check if overtake is completed
-        if self.overtake_initiated and not self.overtake_completed:
-            ev_location = ev_actor.get_location()
-            ev_yaw = math.radians(ev_actor.get_transform().rotation.yaw)
-            ev_state = [ev_location.x, ev_location.y, ev_yaw, 0, 0, None, self.max_s]
-            ev_s, _ = self.motionPlanner.estimate_frenet_state(ev_state, 0)
-
-            if sv_s > ev_s + 10:  # 10m ahead of EV
-                self.overtake_completed = True
-                print(f"RL-SV: Overtake completed at t={elapsed_time:.1f}s")
-
         return sv_s, sv_d, sv_speed
 
     def reset(self):
         """Reset the controller state"""
-        self.overtake_initiated = False
-        self.overtake_completed = False
         self.sv_obs_dict = {'S': [], 'D': [], 'SPEED': []}
         self.s_history = deque([0], maxlen=50)
         self.vehicleController.reset()

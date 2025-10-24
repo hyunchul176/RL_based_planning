@@ -14,6 +14,7 @@ from agents.low_level_controller.controller import VehiclePIDController
 from agents.tools.misc import get_speed
 from agents.low_level_controller.controller import IntelligentDriverModel
 from tools.rl_sv_controller import RLSVController
+from tools.safety_visualizer import SafetyVisualizer
 
 MODULE_WORLD = 'WORLD'
 MODULE_HUD = 'HUD'
@@ -157,6 +158,10 @@ class CarlaGymEnv(gym.Env):
         self.rl_sv_actor_dict = None  # Reference to the switched SV actor dictionary
         self.rl_sv_model = None  # Loaded DDPG model for RL-SV
         self.rl_sv_controller = None  # RLSVController instance
+
+        # Safety visualizer
+        self.safety_visualizer = None
+        self.enable_safety_viz = False  # Will be set in begin_modules
 
     def seed(self, seed=None):
         pass
@@ -447,6 +452,10 @@ class CarlaGymEnv(gym.Env):
         self.n_step += 1
 
         self.actor_enumerated_dict['EGO'] = {'NORM_S': [], 'NORM_D': [], 'S': [], 'D': [], 'SPEED': []}
+
+        # EV(Experiment Vehicle)는 차선 변경하지 않음 - action을 0으로 고정
+        action = 0
+
         if self.verbosity: print('ACTION'.ljust(15), '{:+8.6f}'.format(float(action)))
         if self.is_first_path:  # Episode start is bypassed
             self.is_first_path = False
@@ -564,7 +573,9 @@ class CarlaGymEnv(gym.Env):
                     if self.rl_sv_actor_dict is not None:
                         self.rl_sv_actor_dict['Frenet State'][0].append(sv_s)
                 except Exception as e:
+                    import traceback
                     print(f"RL-SV control error: {e}")
+                    print(f"Traceback: {traceback.format_exc()}")
 
             if self.auto_render:
                 self.render()
@@ -669,6 +680,31 @@ class CarlaGymEnv(gym.Env):
         self.eps_rew += reward
         # print(self.n_step, self.eps_rew)
         if self.verbosity: print('REWARD'.ljust(15), '{:+8.6f}'.format(reward))
+
+        # Update safety visualizer
+        if self.enable_safety_viz and self.safety_visualizer is not None:
+            # Get current simulation time
+            current_time = self.n_step * self.dt
+
+            # Get EV metrics
+            ev_speed = get_speed(self.ego)
+            ev_acc_vec = self.ego.get_acceleration()
+            ev_acc = math.sqrt(ev_acc_vec.x ** 2 + ev_acc_vec.y ** 2 + ev_acc_vec.z ** 2)
+            ev_d = fpath.d[self.f_idx] if hasattr(self, 'f_idx') else 0.0
+
+            # Get nearest vehicle
+            vehicle_ahead = self.ego_los_sensor.get_vehicle_ahead() if self.ego_los_sensor else None
+
+            # Update visualizer
+            self.safety_visualizer.update(
+                current_time=current_time,
+                ev_actor=self.ego,
+                ev_speed=ev_speed,
+                ev_accel=ev_acc,
+                ev_d=ev_d,
+                nearest_vehicle=vehicle_ahead
+            )
+
         return self.state, reward, done, {'reserved': 0}
 
     def _preload_rl_sv_model(self):
@@ -789,6 +825,10 @@ class CarlaGymEnv(gym.Env):
         self.rl_sv_actor_dict = None
         self.rl_sv_controller = None
         # Keep rl_sv_model loaded to avoid reloading each episode
+
+        # Reset safety visualizer
+        if self.enable_safety_viz and self.safety_visualizer is not None:
+            self.safety_visualizer.reset()
         init_norm_d = round((init_d + self.LANE_WIDTH) / (3 * self.LANE_WIDTH), 2)
         ego_s_list = [self.init_s for _ in range(self.look_back)]
         ego_d_list = [init_d for _ in range(self.look_back)]
@@ -836,6 +876,16 @@ class CarlaGymEnv(gym.Env):
         # Pre-load RL model for SV control to avoid freezing during episode
         self._preload_rl_sv_model()
 
+        # Initialize safety visualizer if in play mode
+        if args.play_mode:
+            try:
+                self.safety_visualizer = SafetyVisualizer(max_history=300, update_interval=100)
+                self.enable_safety_viz = True
+                print("[INFO] Safety metrics visualizer initialized")
+            except Exception as e:
+                print(f"[WARNING] Failed to initialize safety visualizer: {e}")
+                self.enable_safety_viz = False
+
         # generate and save global route if it does not exist in the road_maps folder
         if self.global_route is None:
             self.global_route = np.empty((0, 3))
@@ -877,6 +927,16 @@ class CarlaGymEnv(gym.Env):
 
     def destroy(self):
         print('Destroying environment...')
+
+        # Close safety visualizer
+        if self.enable_safety_viz and self.safety_visualizer is not None:
+            try:
+                self.safety_visualizer.save_figure('safety_metrics_final.png')
+                self.safety_visualizer.close()
+                print("[INFO] Safety metrics saved and visualizer closed")
+            except Exception as e:
+                print(f"[WARNING] Failed to close safety visualizer: {e}")
+
         if self.world_module is not None:
             self.world_module.destroy()
             self.traffic_module.destroy()

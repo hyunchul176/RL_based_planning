@@ -39,6 +39,10 @@ LOCAL_PLANNER:
   MAX_SPEED: 15.28                                              # Allowed max speed for ego vehicle; RL's 1 action maps to this value
 
 TRAFFIC_MANAGER:
-  N_SPAWN_CARS: 10                                              # number of cars spawned at each episode
-  MIN_SPEED: 8.33                                               # Min speed for actors in random traffic
-  MAX_SPEED: 11.11                                              # Max speed for actors in random traffic
+  N_SPAWN_CARS: 6                                               # number of cars spawned at each episode (6 SVs + 1 EV = 7 total)
+  MIN_SPEED: 12.78                                              # Min speed for actors in random traffic (46 km/h, slightly faster than EV)
+  MAX_SPEED: 13.89                                              # Max speed for actors in random traffic (50 km/h, slightly faster than EV)
+  EV_LANE_INDEX: 0                                              # EV lane: 2nd from left (lane index 0)
+  SPAWN_RANGE_S: 5                                              # ±5m longitudinal range for spawning around EV (closer spawning)
+  RL_SWITCH_TIME: 5.0                                           # Time (seconds) to switch closest SV to RL control
+  RL_MODEL_PATH: logs/agent_1/models/best_122020.zip           # Path to trained DDPG model for RL-controlled SV
